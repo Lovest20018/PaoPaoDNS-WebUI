@@ -53,3 +53,8 @@ web/.cache/
 # Temporary files
 *.tmp
 .cache/
+
+# Private deployment evidence stays local.
+.build/
+docs/validation/
+docs/ui-operation-optimization-*.md
