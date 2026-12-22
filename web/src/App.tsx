@@ -15,6 +15,8 @@ import {
   Sun,
 } from 'lucide-react';
 import {
+  ConfigError,
+  type FileContent,
   getConfigs,
   getStatus,
   getStoredToken,
@@ -54,9 +56,9 @@ const FILE_LABELS: Record<string, string> = {
   'force_recurse_list.txt': '强制递归',
   'force_dnscrypt_list.txt': '强制加密解析',
   'force_forward_list.txt': '强制自定义转发',
-  'custom_cn_mark.txt': 'CN 域名标记',
-  'force_ttl_rules.txt': 'TTL 规则',
-  'trackerslist.txt': 'Tracker 列表',
+  'custom_cn_mark.txt': '中国大陆域名标记',
+  'force_ttl_rules.txt': '缓存时间（TTL）规则',
+  'trackerslist.txt': 'Tracker 地址列表',
   'custom_mod.yaml': 'MosDNS 自定义模块',
   'unbound_custom.conf': 'Unbound 自定义配置',
 };
@@ -74,7 +76,9 @@ function App() {
   const [configs, setConfigs] = useState<ConfigInfo[]>([]);
   const [selected, setSelected] = useState('custom_env.ini');
   const [content, setContent] = useState('');
-  const [savedContent, setSavedContent] = useState('');
+  const [baseline, setBaseline] = useState<FileContent | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const [disk, setDisk] = useState<FileContent | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -86,7 +90,9 @@ function App() {
     return stored === 'light' ? 'light' : 'dark';
   });
 
-  const dirty = content !== savedContent;
+  const dirty = !!baseline && content !== baseline.content;
+  const busy = loading || saving;
+  const canSave = dirty && !busy && !conflict && !!status?.data_writable;
   const currentInfo = useMemo(
     () => configs.find((item) => item.filename === selected),
     [configs, selected],
@@ -97,24 +103,36 @@ function App() {
     localStorage.setItem('paopaodns-theme', theme);
   }, [theme]);
 
+  const handleFailure = (err: unknown) => {
+    setError(err instanceof Error ? err.message : '操作失败，请重试。');
+    if (err instanceof ConfigError && err.status === 401) {
+      if (!getStoredToken()) setError('');
+      setNeedsAuth(true);
+    }
+  };
+
+  const showFile = (file: FileContent) => {
+    setSelected(file.filename);
+    setBaseline(file);
+    setContent(file.content);
+    setConfigs(items => items.map(item => item.filename === file.filename ? { ...item, exists: file.exists } : item));
+    setNotice('');
+    setConflict(false);
+    setDisk(null);
+  };
+
   const loadWorkspace = async () => {
     setLoading(true);
     setError('');
     try {
-      const [nextStatus, nextConfigs, file] = await Promise.all([
-        getStatus(),
-        getConfigs(),
-        readConfig(selected),
-      ]);
+      const [nextStatus, nextConfigs] = await Promise.all([getStatus(), getConfigs()]);
       setStatus(nextStatus);
       setConfigs(nextConfigs);
-      setContent(file.content);
-      setSavedContent(file.content);
       setNeedsAuth(false);
+      // Reauthentication must not discard an unsaved draft or its original revision.
+      if (!baseline) showFile(await readConfig(selected));
     } catch (err) {
-      const message = err instanceof Error ? err.message : '连接失败';
-      setError(message);
-      setNeedsAuth(message.includes('Unauthorized'));
+      handleFailure(err);
     } finally {
       setLoading(false);
     }
@@ -129,67 +147,48 @@ function App() {
 
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
-      if (dirty) event.preventDefault();
+      if (dirty || conflict) event.preventDefault();
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [dirty]);
+  }, [dirty, conflict]);
 
-  const chooseFile = async (filename: string) => {
-    if (filename === selected) return;
-    if (dirty && !window.confirm('当前文件有未保存的修改，确定切换吗？')) return;
-    setSelected(filename);
+  const openFile = async (filename: string, compare = false) => {
+    if (busy) return;
+    if (!compare && (dirty || conflict) && !window.confirm('读取成功后将放弃当前未保存的修改，确定继续吗？')) return;
     setLoading(true);
     setError('');
     setNotice('');
     try {
       const file = await readConfig(filename);
-      setContent(file.content);
-      setSavedContent(file.content);
+      if (compare) setDisk(file);
+      else showFile(file);
     } catch (err) {
-      setContent('');
-      setSavedContent('');
-      setError(err instanceof Error ? err.message : '读取配置失败');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const reloadCurrent = async () => {
-    if (dirty && !window.confirm('确定放弃当前未保存的修改并重新读取吗？')) return;
-    setLoading(true);
-    setError('');
-    setNotice('');
-    try {
-      const file = await readConfig(selected);
-      setContent(file.content);
-      setSavedContent(file.content);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '读取配置失败');
+      handleFailure(err);
     } finally {
       setLoading(false);
     }
   };
 
   const save = async () => {
+    if (!canSave || !baseline) return;
     setSaving(true);
     setError('');
     setNotice('');
     try {
-      const result = await writeConfig(selected, content);
-      setSavedContent(content);
+      const result = await writeConfig(selected, content, baseline.revision);
+      showFile({ ...result, content });
       setNotice(`${FILE_LABELS[selected]}已保存。${effectLabel(result)}`);
-      setConfigs((items) => items.map((item) => (
-        item.filename === selected ? { ...item, exists: true } : item
-      )));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败');
+      if (err instanceof ConfigError && err.status === 409) setConflict(true);
+      handleFailure(err);
     } finally {
       setSaving(false);
     }
   };
 
   const connect = () => {
+    if (busy || !tokenInput.trim()) return;
     setToken(tokenInput.trim());
     void loadWorkspace();
   };
@@ -201,7 +200,7 @@ function App() {
           <div className="brand-mark"><FileCode2 size={21} /></div>
           <div>
             <strong>PaoPaoDNS Config</strong>
-            <span>轻量配置编辑器</span>
+            <span>轻量配置编辑器 · v0.2.1</span>
           </div>
         </div>
         <div className="topbar-actions">
@@ -229,8 +228,9 @@ function App() {
           <section className="auth-card">
             <div className="auth-icon"><KeyRound size={24} /></div>
             <h1>连接配置目录</h1>
-            <p>输入部署 WebUI 时设置的 WEB_UI_TOKEN。Token 只保存在当前浏览器。</p>
+            <p>输入部署 WebUI 时设置的 WEB_UI_TOKEN。访问令牌保存在当前浏览器。</p>
             <input
+              aria-label="访问令牌"
               type="password"
               value={tokenInput}
               onChange={(event) => setTokenInput(event.target.value)}
@@ -238,8 +238,15 @@ function App() {
               placeholder="WEB_UI_TOKEN"
               autoFocus
             />
-            <button className="primary-button" onClick={connect}>连接</button>
-            {error && <div className="message error"><AlertCircle size={16} />{error}</div>}
+            <button className="primary-button" onClick={connect} disabled={busy || !tokenInput.trim()}>连接</button>
+            {error && <div role="alert" className="message error"><AlertCircle size={16} />{error}</div>}
+          </section>
+        </main>
+      ) : !status ? (
+        <main className="auth-wrap">
+          <section className="auth-card"><h1>连接配置目录失败</h1>
+            <p role="alert">{error}</p>
+            <button className="primary-button" onClick={() => void loadWorkspace()}>重新连接</button>
           </section>
         </main>
       ) : (
@@ -255,7 +262,9 @@ function App() {
                     <button
                       key={filename}
                       className={`file-item ${selected === filename ? 'active' : ''}`}
-                      onClick={() => void chooseFile(filename)}
+                      aria-current={selected === filename ? 'page' : undefined}
+                      disabled={busy}
+                      onClick={() => { if (filename !== selected || !baseline) void openFile(filename); }}
                     >
                       <span className={`file-dot ${info?.exists ? 'exists' : ''}`} />
                       <span>
@@ -278,10 +287,10 @@ function App() {
                 <p>{effectLabel(currentInfo)}</p>
               </div>
               <div className="editor-actions">
-                <button className="secondary-button" onClick={() => void reloadCurrent()} disabled={loading || saving}>
+                <button className="secondary-button" onClick={() => void openFile(selected)} disabled={busy}>
                   <RefreshCw size={16} />重新读取
                 </button>
-                <button className="primary-button" onClick={() => void save()} disabled={!dirty || loading || saving || !status?.data_writable}>
+                <button className="primary-button" onClick={() => void save()} title="保存（Ctrl / ⌘ + S）" disabled={!canSave}>
                   {saving ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}
                   {saving ? '保存中' : '保存'}
                 </button>
@@ -290,28 +299,56 @@ function App() {
 
             <div className={`effect-note ${currentInfo?.requires_restart ? 'warn' : ''}`}>
               <Check size={16} />
-              保存前会校验格式，并将旧内容备份为 <code>{selected}.bak</code>。
+              <span>{!status.data_writable ? '配置目录只读，可查看和复制内容。'
+                : !baseline ? '读取成功后即可编辑。'
+                : currentInfo?.exists ? <>保存前校验格式，旧内容备份至 <code>{selected}.bak</code>。</>
+                  : '文件尚未创建，首次保存时创建。'}</span>
             </div>
 
-            {error && <div className="message error"><AlertCircle size={16} />{error}</div>}
-            {notice && <div className="message success"><Check size={16} />{notice}</div>}
+            {error && <div role="alert" className="message error"><AlertCircle size={16} />{error}</div>}
+            {notice && <div role="status" className="message success"><Check size={16} />{notice}</div>}
+
+            {conflict && <section className="conflict" aria-label="版本冲突">
+              <strong>版本冲突 · 草稿已保留</strong>
+              <button className="secondary-button" disabled={busy} onClick={() => void openFile(selected, true)}>
+                {disk ? '刷新磁盘版本' : '查看磁盘版本'}
+              </button>
+              {disk && <>
+                <p>{disk.exists ? '当前磁盘内容（只读）' : '磁盘文件已删除'}。请在下方草稿中合并需要保留的内容。</p>
+                <pre>{disk.content || '（空）'}</pre>
+                <button className="secondary-button" disabled={busy} onClick={() => {
+                  setBaseline(disk);
+                  setConfigs(items => items.map(item => item.filename === disk.filename ? { ...item, exists: disk.exists } : item));
+                  setConflict(false);
+                  setDisk(null);
+                  setError('');
+                  setNotice(content === disk.content ? '内容与磁盘版本一致。' : '已更新比较基准，草稿未写入。请核对后保存。');
+                }}>已核对，以此版本为基准保留草稿</button>
+              </>}
+            </section>}
 
             <div className="editor-wrap">
-              {loading ? (
+              {loading && !baseline ? (
                 <div className="loading"><LoaderCircle className="spin" size={23} />正在读取配置</div>
-              ) : (
+              ) : !baseline ? <p className="loading">未读取到配置，请重新读取或选择其他文件。</p> : (
                 <textarea
                   aria-label={`${selected} 内容`}
                   value={content}
                   onChange={(event) => setContent(event.target.value)}
                   spellCheck={false}
-                  disabled={!status?.data_writable}
+                  readOnly={busy || !status.data_writable}
+                  onKeyDown={event => {
+                    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+                      event.preventDefault();
+                      if (!event.repeat) void save();
+                    }
+                  }}
                 />
               )}
             </div>
             <footer className="editor-footer">
               <span>{content.split('\n').length} 行 · {new Blob([content]).size} 字节</span>
-              <span className={dirty ? 'dirty' : ''}>{dirty ? '有未保存修改' : '已与磁盘同步'}</span>
+              <span className={dirty ? 'dirty' : ''}>{loading ? '正在读取…' : !baseline ? '读取失败' : conflict ? '版本冲突' : dirty ? '有未保存修改' : '无未保存修改'}</span>
             </footer>
           </section>
         </main>

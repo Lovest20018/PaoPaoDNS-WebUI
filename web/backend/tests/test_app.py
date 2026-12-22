@@ -142,3 +142,84 @@ def test_trusted_proxy_can_forward_client_ip(client, monkeypatch):
         environ_base={"REMOTE_ADDR": "192.0.2.10"},
     ):
         assert backend._client_ip() == "203.0.113.9"
+
+
+def test_revision_prevents_overwriting_other_editors_and_backup(client, tmp_path):
+    api = "/api/configs/custom_env.ini"
+    path = tmp_path / "custom_env.ini"
+    original = b'CNAUTO="no"\r\n'
+    path.write_bytes(original)
+    first = client.get(api, headers=AUTH_HEADERS).get_json()
+    draft = {"content": 'CNAUTO="yes"\n', "revision": first["revision"]}
+    result = client.put(api, json=draft, headers=AUTH_HEADERS)
+    assert result.status_code == 200
+    assert result.get_json()["revision"] == client.get(api, headers=AUTH_HEADERS).get_json()["revision"]
+    assert client.put(api, json={**draft, "content": "# stale"}, headers=AUTH_HEADERS).status_code == 409
+    assert path.read_bytes() == draft["content"].encode()
+    assert (tmp_path / "custom_env.ini.bak").read_bytes() == original
+    path.unlink()
+    draft["revision"] = result.get_json()["revision"]
+    assert client.put(api, json=draft, headers=AUTH_HEADERS).status_code == 409
+    assert not path.exists()
+
+
+def test_missing_and_empty_files_have_distinct_revisions(client, tmp_path):
+    api = "/api/configs/custom_env.ini"
+    missing = client.get(api, headers=AUTH_HEADERS).get_json()["revision"]
+    path = tmp_path / "custom_env.ini"
+    path.touch()
+    assert client.get(api, headers=AUTH_HEADERS).get_json()["revision"] != missing
+    assert client.put(api, json={"content": "# new", "revision": missing}, headers=AUTH_HEADERS).status_code == 409
+    assert client.put(api, json={"content": "# new", "revision": None}, headers=AUTH_HEADERS).status_code == 400
+    assert not (tmp_path / "custom_env.ini.bak").exists()
+
+
+def test_backup_failure_preserves_original(client, tmp_path):
+    path = tmp_path / "custom_env.ini"
+    path.write_text("# original", encoding="utf-8")
+    (tmp_path / "custom_env.ini.bak").mkdir()
+    assert put_config(client, path.name, "# replacement").status_code == 500
+    assert path.read_bytes() == b"# original"
+
+
+def test_bad_encoding_does_not_create_an_editable_empty_file(client, tmp_path):
+    (tmp_path / "custom_env.ini").write_bytes(b"\xff")
+    assert client.get("/api/configs/custom_env.ini", headers=AUTH_HEADERS).status_code == 422
+
+
+def test_two_simultaneous_saves_only_accept_one_revision(client, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "custom_env.ini"
+    path.write_bytes(b"# original")
+    api = "/api/configs/custom_env.ini"
+    rev = client.get(api, headers=AUTH_HEADERS).get_json()["revision"]
+    ready = Barrier(2)
+
+    def submit(text):
+        with backend.app.test_client() as editor:
+            ready.wait(timeout=5)
+            return editor.put(api, json={"content": text, "revision": rev}, headers=AUTH_HEADERS).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(submit, ["# one", "# two"])) == [200, 409]
+    assert path.read_bytes() in {b"# one", b"# two"}
+    assert (tmp_path / "custom_env.ini.bak").read_bytes() == b"# original"
+
+
+def test_partial_write_restores_exact_bytes(client, tmp_path, monkeypatch):
+    path = tmp_path / "custom_env.ini"
+    path.write_bytes(b"# original")
+    write = backend._write_bytes
+
+    def interrupted(target, data):
+        if data == b"# replacement":
+            write(target, b"# part")
+            raise OSError("interrupted")
+        write(target, data)
+
+    monkeypatch.setattr(backend, "_write_bytes", interrupted)
+    assert put_config(client, path.name, "# replacement").status_code == 500
+    assert path.read_bytes() == b"# original"
+    assert (tmp_path / "custom_env.ini.bak").read_bytes() == b"# original"

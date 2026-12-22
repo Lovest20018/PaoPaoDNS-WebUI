@@ -1,5 +1,11 @@
 # PaoPaoDNS Config
 
+> **维护说明**　后续新功能和主要更新集中在 [LovestDNS](https://github.com/Lovest20018/LovestDNS)。如果需要查询记录、广告过滤、缓存观测或链路诊断，请查看 [LovestDNS 的部署说明](https://github.com/Lovest20018/LovestDNS#readme)。
+>
+> 本仓库继续提供面向已有 PaoPaoDNS 用户的轻量配置编辑器，以兼容性和必要修复为主。升级此编辑器不会替换 DNS 主容器，也不会自动迁移到 LovestDNS。
+
+**[v0.2.1 更新说明](docs/releases/v0.2.1.md)** · [下载与镜像](https://github.com/Lovest20018/PaoPaoDNS-WebUI/releases/tag/v0.2.1)
+
 一个给 [PaoPaoDNS](https://github.com/kkkgo/PaoPaoDNS) 使用的轻量配置文件编辑器。
 
 它以 sidecar 容器运行，与 PaoPaoDNS 共享 `/data`。项目只负责安全地读取和保存上游支持的用户配置文件，不管理容器、不生成部署配置，也不推断主容器的运行状态。
@@ -11,7 +17,7 @@
 - 保存旧内容为同目录 `.bak` 文件
 - 使用原路径截断写入，让 PaoPaoDNS 的 `inotifywait` 能观察到变更
 - 提示配置会自动加载、需要执行 `reload.sh`，还是需要重启容器
-- 使用 Token 保护所有配置 API，并记录鉴权失败和文件写入日志
+- 使用访问令牌（Token）保护所有配置 API，并记录鉴权失败和文件写入日志
 
 | 分组 | 文件 |
 | --- | --- |
@@ -19,6 +25,12 @@
 | 域名分流 | `force_recurse_list.txt`、`force_dnscrypt_list.txt`、`force_forward_list.txt`、`custom_cn_mark.txt` |
 | 规则 | `force_ttl_rules.txt`、`trackerslist.txt` |
 | 专家配置 | `custom_mod.yaml`、`unbound_custom.conf` |
+
+## 编辑与保存
+
+在编辑区按 Ctrl+S 或 ⌘+S 保存。网页会检查所读版本。如果另一位管理员已修改或删除文件，保存会暂停，草稿留在当前页面。点击“查看磁盘版本”，在草稿中合并需要保留的内容，核对后更新比较基准，再保存。再次修改仍会触发检查。
+
+“重新读取”会在确认并成功读取后替换草稿。草稿只在当前页面内保留，关闭或刷新页面前请先保存或另行复制。已有文件备份失败时，编辑器会停止写入。
 
 ## 快速部署
 
@@ -126,6 +138,8 @@ pytest
 ```
 
 ## API
+
+读取配置会返回内容版本 `revision`。写入时可将它与 `content` 一起提交。若当前文件与该版本不符，返回 HTTP 409，不会改写配置或备份。成功写入会返回新版本。为兼容旧客户端，不传 `revision` 仍可写入，此时不检查并发修改。编辑器之间通过共享目录锁协调读写，直接修改磁盘的其他程序不会遵守此锁。
 
 ```text
 GET  /api/status

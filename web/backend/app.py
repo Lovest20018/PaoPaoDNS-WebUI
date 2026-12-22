@@ -1,12 +1,15 @@
 """Lightweight PaoPaoDNS configuration-file editor backend."""
 
+import hashlib
 import hmac
 import ipaddress
 import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
+from contextlib import contextmanager
 from urllib.parse import urlparse
 
 from flask import Flask, jsonify, request, send_from_directory
@@ -247,72 +250,76 @@ def _content_size_error(filename: str, content: str) -> str:
     return f"Content exceeds size limit ({limit // 1024}KB)" if len(content.encode("utf-8")) > limit else ""
 
 
-def _read_file(filename: str) -> tuple[str | None, int]:
-    path = _safe_path(filename)
-    if path is None:
-        return None, 403
-    if not os.path.exists(path):
-        return "", 404
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as file:
-            return file.read(), 200
-    except OSError:
-        return None, 500
-
-
-def _restore_failed_write(path: str, existed_before: bool, original_bytes: bytes, read_ok: bool) -> None:
-    try:
-        if existed_before and read_ok:
-            with open(path, "wb") as file:
-                file.write(original_bytes)
-                file.flush()
-                os.fsync(file.fileno())
+@contextmanager
+def _config_lock(filename: str, *, write: bool):
+    # Gunicorn uses two processes. Lock the shared directory on Linux so that
+    # missing files are covered too, without creating files on read-only mounts.
+    with WRITE_LOCKS[filename]:
+        if os.name != "posix":
+            yield
             return
-        if existed_before and os.path.exists(path + ".bak"):
-            shutil.copy2(path + ".bak", path)
-            return
-        if not existed_before and os.path.exists(path):
-            os.remove(path)
-    except OSError:
-        pass
+        import fcntl
+        fd = os.open(DATA_DIR, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+            yield
+        finally:
+            os.close(fd)
 
 
-def _atomic_write(filename: str, content: str) -> tuple[bool, str]:
-    """Write in place so PaoPaoDNS's path-based inotify watcher sees the change."""
-    path = _safe_path(filename)
-    if path is None:
-        return False, "File not allowed"
-    size_error = _content_size_error(filename, content)
-    if size_error:
-        return False, size_error
+def _snapshot(path: str) -> bytes | None:
     try:
-        with WRITE_LOCKS[filename]:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            existed_before = os.path.exists(path)
-            original_bytes = b""
-            read_ok = False
-            if existed_before:
-                try:
-                    with open(path, "rb") as original:
-                        original_bytes = original.read()
-                    read_ok = True
-                except OSError:
-                    pass
-                try:
-                    shutil.copy2(path, path + ".bak")
-                except OSError:
-                    pass
+        with open(path, "rb") as file:
+            return file.read()
+    except FileNotFoundError:
+        return None
+
+
+def _revision(data: bytes | None) -> str:
+    return "missing" if data is None else hashlib.sha256(data).hexdigest()
+
+
+class ConfigChanged(Exception):
+    pass
+
+
+def _write_bytes(path: str, data: bytes) -> None:
+    with open(path, "wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def _write_config(filename: str, path: str, content: bytes, revision: str | None) -> str:
+    """Keep the inode so PaoPaoDNS's path-based inotify watcher sees the change."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with _config_lock(filename, write=True):
+        previous = _snapshot(path)
+        if revision is not None and revision != _revision(previous):
+            raise ConfigChanged
+        if previous is not None:
+            # Stop before touching the original if the backup cannot be made.
+            fd, temp = tempfile.mkstemp(dir=DATA_DIR, prefix=".backup-")
+            os.close(fd)
             try:
-                with open(path, "w", encoding="utf-8") as file:
-                    file.write(content)
-                    file.flush()
-                    os.fsync(file.fileno())
+                shutil.copy2(path, temp)
+                os.replace(temp, path + ".bak")
+            finally:
+                if os.path.exists(temp):
+                    os.remove(temp)
+        try:
+            _write_bytes(path, content)
+        except OSError:
+            try:
+                if previous is None:
+                    if os.path.exists(path):
+                        os.remove(path)
+                else:
+                    _write_bytes(path, previous)
             except OSError:
-                _restore_failed_write(path, existed_before, original_bytes, read_ok)
-                raise
-        return True, ""
-    except OSError as error:
-        return False, str(error)
+                logger.exception("Could not restore %s after write failure", filename)
+            raise
+        return _revision(content)
 
 
 @app.errorhandler(413)
@@ -344,21 +351,29 @@ def api_configs():
 
 @app.route("/api/configs/<filename>", methods=["GET"])
 def api_read_config(filename):
-    content, status = _read_file(filename)
-    if status == 403:
+    path = _safe_path(filename)
+    if path is None:
         return jsonify({"error": "File not allowed"}), 403
-    if status == 500:
+    try:
+        with _config_lock(filename, write=False):
+            raw = _snapshot(path)
+            content = (raw or b"").decode("utf-8")
+            return jsonify({**_config_info(filename), "exists": raw is not None,
+                            "content": content, "revision": _revision(raw)})
+    except UnicodeDecodeError:
+        return jsonify({"error": "File is not valid UTF-8"}), 422
+    except OSError:
         return jsonify({"error": "Failed to read file"}), 500
-    return jsonify({**_config_info(filename), "content": content or ""})
 
 
 @app.route("/api/configs/<filename>", methods=["PUT"])
 def api_write_config(filename):
     client_ip = _client_ip()
     data = request.get_json(silent=True)
-    if not data or "content" not in data:
+    if not isinstance(data, dict) or "content" not in data:
         return jsonify({"error": "Missing content"}), 400
-    if _safe_path(filename) is None:
+    path = _safe_path(filename)
+    if path is None:
         logger.warning("Rejected write to disallowed file '%s' from %s", filename, client_ip)
         return jsonify({"error": "File not allowed"}), 403
     content = data["content"]
@@ -373,12 +388,17 @@ def api_write_config(filename):
     if size_error:
         logger.warning("Size limit exceeded for '%s' from %s", filename, client_ip)
         return jsonify({"error": size_error}), 413
-    success, write_error = _atomic_write(filename, content)
-    if not success:
-        logger.error("Failed to write '%s' from %s: %s", filename, client_ip, write_error)
-        return jsonify({"error": f"Failed to write file: {write_error}"}), 500
+    if "revision" in data and not isinstance(data["revision"], str):
+        return jsonify({"error": "Invalid revision"}), 400
+    try:
+        revision = _write_config(filename, path, content.encode("utf-8"), data.get("revision"))
+    except ConfigChanged:
+        return jsonify({"error": "File changed on disk"}), 409
+    except OSError as error:
+        logger.error("Failed to write '%s' from %s: %s", filename, client_ip, error)
+        return jsonify({"error": "Failed to write file"}), 500
     logger.info("Wrote '%s' (%s bytes) from %s", filename, content_size, client_ip)
-    return jsonify({"message": "File saved successfully", **_config_info(filename)})
+    return jsonify({"message": "File saved successfully", "revision": revision, **_config_info(filename)})
 
 
 @app.route("/", defaults={"path": ""})
